@@ -18,6 +18,22 @@ npm install
 npm run dev        # Entwicklung: http://localhost:5173
 ```
 
+## Als Mac-App (ohne Chrome)
+
+K40 Web lässt sich als eigenständige macOS-App bauen (Electron, enthält ein eigenes Chromium mit WebUSB):
+
+```bash
+npm install
+npm run app            # erzeugt release/K40 Web-darwin-arm64/K40 Web.app
+```
+
+Die App nach `/Programme` ziehen und starten. „Laser verbinden“ nimmt den K40 (1a86:5512) direkt –
+ohne Auswahldialog; andere USB-Geräte sind für die App gesperrt. Für Intel-Macs: `npm run build && node tools/package-app.mjs x64`.
+
+Die App ist nicht signiert. Selbst gebaut startet sie ohne Rückfrage; wurde sie heruntergeladen,
+beim ersten Mal Rechtsklick → „Öffnen“ (oder `xattr -dr com.apple.quarantine "/Applications/K40 Web.app"`).
+Das Icon entsteht aus `build/icon.svg` mit `npm run app:icon`.
+
 ## Bedienung
 
 1. **Laser verbinden** → im Chrome-Dialog das Gerät „USB-EPP/I2C… CH341A“ (1a86:5512) wählen.
@@ -36,17 +52,30 @@ npm run dev        # Entwicklung: http://localhost:5173
 
 ### Formen
 
-In der Karte „Objekte“ lassen sich einfache Formen ohne Zeichenprogramm hinzufügen und
-über Maße einstellen: **Rechteck** (mit Eckenradius), **Kreis/Ellipse**, **Linie** (Länge, Winkel)
-und **Vieleck** – jeweils schneiden, gravieren oder (als Raster) füllen.
+Links auf der Arbeitsfläche schwebt eine **Werkzeugpalette** (am Griff oben verschiebbar):
+**Rechteck** (mit Eckenradius), **Kreis/Ellipse**, **Polylinie**, **Vieleck**, **Text**, **Rahmen** und **Testmuster**.
+Ein Klick legt die Form an; ihre Parameter stehen in einem **Popover direkt neben dem ausgewählten
+Objekt** – jeweils schneiden, gravieren oder (als Raster) füllen.
 
+- **Polylinie** wird auf der Arbeitsfläche gezeichnet: Klicks setzen Punkte (Raster 0,5 mm,
+  Alt = frei, Shift = Winkel in 15°-Schritten), Doppelklick oder Enter beendet, Klick auf den
+  Startpunkt schließt sie, ⌫ nimmt den letzten Punkt zurück, Esc bricht ab. Danach lassen sich
+  Breite/Höhe skalieren und die Punkte als Liste („x; y“ pro Zeile) exakt bearbeiten.
+- **Text**: mehrzeilig, mit Schriftart, Fett, Höhe der Großbuchstaben (mm), Zeilenabstand,
+  Laufweite und Ausrichtung. Mit *Verfügbare Breite* wird links/zentriert/rechts innerhalb eines
+  festen Feldes ausgerichtet (nach der sichtbaren Tinte, z. B. Namen mittig auf gleich breiten
+  Schildern); zu lange Zeilen werden auf Wunsch verkleinert. *Füllen* graviert die Buchstaben als Raster, *Gravieren/Schneiden*
+  fährt ihren Umriss als Vektor ab. Mitgeliefert sind freie Schriften (Roboto, Lora, Dancing Script,
+  Stardos Stencil – Schablonenschrift, ideal zum Ausschneiden –, Bebas Neue); eigene Schriften
+  lassen sich als TTF/OTF/WOFF laden (gelten bis zum Neustart).
 - **Rahmen** legt ein Schnitt-Rechteck mit einstellbarem Abstand um das ausgewählte Objekt
   (ohne Auswahl um alle) – z. B. um ein graviertes Teil direkt auszuschneiden. Der Rahmen
   wandert mit seinem Objekt mit und passt sich an, wenn die Datei neu geladen wird.
 - **Testmuster**: eine Reihe Felder mit steigender Geschwindigkeit (gefüllt als Raster oder als
   Quadrat-Linien), beschriftet mit der jeweiligen Geschwindigkeit. Die Leistung stellt man am
   K40 am Poti ein.
-- Entfernen mit × in der Liste oder der Entf-Taste.
+- Die Karte „Objekte“ in der Seitenleiste listet alles auf dem Arbeitsbereich. Entfernen mit ×,
+  dem Papierkorb im Popover oder der Entf-Taste.
 
 ### Verbindungsstatus
 

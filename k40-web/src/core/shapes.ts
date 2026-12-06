@@ -21,12 +21,12 @@ export interface EllipseShape {
   h: number;
   op: ShapeOp;
 }
-export interface LineShape {
-  kind: 'line';
-  length: number;
-  /** Grad, 0 = waagrecht nach rechts, positiv = gegen den Uhrzeigersinn */
-  angle: number;
-  op: 'cut' | 'engrave';
+export interface PolylineShape {
+  kind: 'polyline';
+  /** Punkte in mm relativ zur linken oberen Ecke (normiert: kleinstes x/y = 0) */
+  points: [number, number][];
+  closed: boolean;
+  op: ShapeOp;
 }
 export interface PolygonShape {
   kind: 'polygon';
@@ -46,14 +46,31 @@ export interface TestShape {
   gap: number;
   labels: boolean;
 }
-export type Shape = RectShape | EllipseShape | LineShape | PolygonShape | TestShape;
-export type OutlineShape = Exclude<Shape, TestShape>;
+export interface TextShape {
+  kind: 'text';
+  text: string;
+  font: string;
+  bold: boolean;
+  /** Höhe der Großbuchstaben in mm */
+  height: number;
+  lineSpacing: number;
+  letterSpacing: number;
+  align: 'left' | 'center' | 'right';
+  /** verfügbare Breite in mm (0 = so breit wie der Text) */
+  width?: number;
+  /** zu lange Zeilen auf die Breite verkleinern */
+  fit?: boolean;
+  op: ShapeOp;
+}
+export type Shape = RectShape | EllipseShape | PolylineShape | PolygonShape | TextShape | TestShape;
+export type OutlineShape = Exclude<Shape, TestShape | TextShape>;
 
 export const SHAPE_NAMES: Record<Shape['kind'], string> = {
   rect: 'Rechteck',
   ellipse: 'Kreis',
-  line: 'Linie',
+  polyline: 'Polylinie',
   polygon: 'Vieleck',
+  text: 'Text',
   test: 'Testmuster',
 };
 
@@ -65,10 +82,12 @@ export function defaultShape(kind: Shape['kind']): Shape {
       return { kind, w: 40, h: 30, r: 0, op: 'cut' };
     case 'ellipse':
       return { kind, w: 30, h: 30, op: 'cut' };
-    case 'line':
-      return { kind, length: 50, angle: 0, op: 'cut' };
+    case 'polyline':
+      return { kind, points: [[0, 20], [15, 0], [30, 20], [45, 0]], closed: false, op: 'cut' };
     case 'polygon':
       return { kind, n: 6, d: 30, op: 'cut' };
+    case 'text':
+      return { kind, text: 'Text', font: 'Roboto', bold: false, height: 10, lineSpacing: 1.25, letterSpacing: 0, align: 'left', width: 0, fit: true, op: 'fill' };
     case 'test':
       return { kind, mode: 'raster', count: 5, ...TEST_SPEEDS.raster, size: 10, gap: 3, labels: true };
   }
@@ -83,13 +102,11 @@ export function shapeOutline(s: OutlineShape): { d: string; w: number; h: number
       return { d: rectPath(0, 0, s.w, s.h, s.r, s.r), w: s.w, h: s.h, closed: true };
     case 'ellipse':
       return { d: ellipsePath(s.w / 2, s.h / 2, s.w / 2, s.h / 2), w: s.w, h: s.h, closed: true };
-    case 'line': {
-      const a = (s.angle * Math.PI) / 180;
-      const dx = r6(s.length * Math.cos(a));
-      const dy = r6(-s.length * Math.sin(a));
-      const x0 = dx < 0 ? -dx : 0;
-      const y0 = dy < 0 ? -dy : 0;
-      return { d: `M${x0} ${y0}L${r6(x0 + dx)} ${r6(y0 + dy)}`, w: Math.abs(dx), h: Math.abs(dy), closed: false };
+    case 'polyline': {
+      const xs = s.points.map((p) => p[0]);
+      const ys = s.points.map((p) => p[1]);
+      const d = s.points.map(([x, y], i) => `${i ? 'L' : 'M'}${r6(x)} ${r6(y)}`).join('') + (s.closed ? 'Z' : '');
+      return { d, w: r6(Math.max(...xs) - Math.min(...xs)), h: r6(Math.max(...ys) - Math.min(...ys)), closed: s.closed };
     }
     case 'polygon': {
       const R = s.d / 2;
@@ -107,6 +124,36 @@ export function shapeOutline(s: OutlineShape): { d: string; w: number; h: number
     }
   }
 }
+
+/** Punkte so verschieben, dass das kleinste x/y 0 ist; dx/dy = Verschiebung der Form auf dem Bett. */
+export function normalizePoints(pts: [number, number][]): { points: [number, number][]; dx: number; dy: number } {
+  const dx = Math.min(...pts.map((p) => p[0]));
+  const dy = Math.min(...pts.map((p) => p[1]));
+  return { points: pts.map(([x, y]) => [r6(x - dx), r6(y - dy)] as [number, number]), dx, dy };
+}
+
+/** Punkteliste als Text ("x; y" pro Zeile, Dezimalkomma) */
+export function formatPoints(pts: [number, number][]): string {
+  return pts.map(([x, y]) => `${fmtNum2(x)}; ${fmtNum2(y)}`).join('\n');
+}
+
+/** Liest "x; y", "x y" oder "x,y" pro Zeile (Dezimalpunkt oder -komma). */
+export function parsePoints(text: string): [number, number][] {
+  const out: [number, number][] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let parts = line.includes(';') ? line.split(';') : line.split(/\s+/);
+    if (parts.length === 1 && (line.match(/,/g) ?? []).length === 1) parts = line.split(',');
+    if (parts.length !== 2) throw new Error(`Zeile „${line}“: bitte „x; y“ angeben.`);
+    const [x, y] = parts.map((t) => parseFloat(t.trim().replace(',', '.')));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`Zeile „${line}“ ist keine Zahl.`);
+    out.push([x, y]);
+  }
+  return out;
+}
+
+const fmtNum2 = (v: number) => String(Math.round(v * 100) / 100).replace('.', ',');
 
 export interface TestField {
   x: number;

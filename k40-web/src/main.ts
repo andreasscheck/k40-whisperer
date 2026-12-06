@@ -3,8 +3,9 @@ import { simulateEgv, type SimResult } from './core/egvSim';
 import { DEFAULT_JOB, buildJob, grayToBits, type GrayRaster, type JobOps, type RasterBits } from './core/job';
 import type { BoardName } from './core/laserSpeed';
 import type { Polyline } from './core/pathFlatten';
-import { SHAPE_NAMES, TEST_SPEEDS, defaultShape, type RectShape, type Shape } from './core/shapes';
+import { SHAPE_NAMES, TEST_SPEEDS, defaultShape, formatPoints, normalizePoints, parsePoints, shapeOutline, type RectShape, type Shape } from './core/shapes';
 import { loadImage, loadSvg, renderRaster, type Design } from './io/design';
+import { addFontFile, fontNames, hasBold } from './io/fonts';
 import { buildShapeDesign, composeExtras, composeRaster, composeVectors, itemBox, unionBox, type Box, type Item } from './io/layout';
 import { AbortedError, K40Usb, STATUS } from './usb/k40usb';
 
@@ -273,15 +274,49 @@ async function rebuildShape(it: Item): Promise<boolean> {
   }
 }
 
+/** Anzeigename einer Form (Text: der Text selbst) */
+function shapeName(sh: Shape): string {
+  if (sh.kind !== 'text') return isFrameShape(sh) ? 'Rahmen' : SHAPE_NAMES[sh.kind];
+  const t = sh.text.replace(/\s+/g, ' ').trim();
+  return `„${t.length > 24 ? t.slice(0, 23) + '…' : t}“`;
+}
+const isFrameShape = (sh: Shape) => sh.kind === 'rect' && !!sh.frame;
+
+/** Eigene Schriftdatei wählen und dem Text-Objekt zuweisen */
+function pickFontFile(it: Item) {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.ttf,.otf,.woff,font/ttf,font/otf,font/woff';
+  inp.addEventListener('change', async () => {
+    const f = inp.files?.[0];
+    if (!f || it.shape?.kind !== 'text') return;
+    try {
+      const name = await addFontFile(f);
+      it.shape.font = name;
+      it.shape.bold = false;
+      if (await rebuildShape(it)) {
+        clampItem(it);
+        setStatus(`Schrift „${name}“ geladen.`);
+        renderEditor();
+        refreshAll();
+      }
+    } catch (e) {
+      setStatus((e as Error).message, 'error');
+    }
+  });
+  inp.click();
+}
+
 async function addShape(kind: Shape['kind']) {
   if (busy) return;
-  const it: Item = { id: nextId++, name: SHAPE_NAMES[kind], x: 0, y: 0, design: null as unknown as Design, version: 0, shape: defaultShape(kind) };
+  const shape = defaultShape(kind);
+  const it: Item = { id: nextId++, name: shapeName(shape), x: 0, y: 0, design: null as unknown as Design, version: 0, shape };
   if (!(await rebuildShape(it))) return;
   placeFree(it);
   items.push(it);
   selectedId = it.id;
   setOpsFromContent();
-  setStatus(`${it.name} hinzugefügt – Maße unter „Objekte“ einstellen, mit der Maus verschieben.`);
+  setStatus(`${it.name} hinzugefügt – Maße im Popover einstellen, mit der Maus verschieben.`);
   renderEditor();
   refreshAll();
 }
@@ -409,12 +444,19 @@ function itemKind(it: Item): string {
 interface FieldSpec {
   label: string;
   unit?: string;
-  type: 'num' | 'int' | 'select' | 'check';
+  type: 'num' | 'int' | 'select' | 'check' | 'text' | 'button';
+  /** Textfeld: schon beim Tippen übernehmen */
+  live?: boolean;
+  /** live: leere Eingabe beim Tippen ignorieren statt zurückzusetzen */
+  allowEmptyWhileTyping?: boolean;
+  rows?: number;
+  action?: () => void;
   min?: number;
   max?: number;
   step?: number;
   options?: [string, string][];
   get: () => number | string | boolean;
+  /** darf bei ungültiger Eingabe werfen */
   set: (v: number | string | boolean) => void;
 }
 
@@ -424,7 +466,7 @@ const OPS_ALL: [string, string][] = [
   ['fill', 'Füllen (Raster)'],
 ];
 
-function specFor(sh: Shape): FieldSpec[] {
+function specFor(sh: Shape, it: Item): FieldSpec[] {
   const num = (label: string, unit: string, get: () => number, set: (v: number) => void, min = 0.1, step = 0.5): FieldSpec => ({
     label,
     unit,
@@ -450,8 +492,84 @@ function specFor(sh: Shape): FieldSpec[] {
       return [num('Breite', 'mm', () => sh.w, (v) => (sh.w = v)), num('Höhe', 'mm', () => sh.h, (v) => (sh.h = v)), num('Eckenradius', 'mm', () => sh.r, (v) => (sh.r = v), 0), op()];
     case 'ellipse':
       return [num('Breite', 'mm', () => sh.w, (v) => (sh.w = v)), num('Höhe', 'mm', () => sh.h, (v) => (sh.h = v)), op()];
-    case 'line':
-      return [num('Länge', 'mm', () => sh.length, (v) => (sh.length = v)), { ...num('Winkel', '°', () => sh.angle, (v) => (sh.angle = v), -360, 15), min: -360, max: 360 }, op(OPS_ALL.slice(0, 2))];
+    case 'polyline': {
+      const size = () => shapeOutline(sh);
+      const scale = (axis: 0 | 1, v: number) => {
+        const cur = axis === 0 ? size().w : size().h;
+        if (cur <= 1e-9) throw new Error(`${axis === 0 ? 'Breite' : 'Höhe'} ist 0 – über die Punkte ändern.`);
+        sh.points = sh.points.map((p) => {
+          const q: [number, number] = [p[0], p[1]];
+          q[axis] = p[axis] * (v / cur);
+          return q;
+        });
+      };
+      return [
+        op(sh.closed ? OPS_ALL : OPS_ALL.slice(0, 2)),
+        {
+          label: 'Geschlossen',
+          type: 'check',
+          get: () => sh.closed,
+          set: (v) => {
+            sh.closed = v as boolean;
+            if (!sh.closed && sh.op === 'fill') sh.op = 'cut';
+          },
+        },
+        num('Breite', 'mm', () => Math.round(size().w * 100) / 100, (v) => scale(0, v)),
+        num('Höhe', 'mm', () => Math.round(size().h * 100) / 100, (v) => scale(1, v)),
+        {
+          label: 'Punkte (x; y in mm)',
+          type: 'text',
+          get: () => formatPoints(sh.points),
+          set: (v) => {
+            const p = parsePoints(v as string);
+            if (p.length < 2) throw new Error('Mindestens 2 Punkte angeben.');
+            sh.points = p;
+          },
+        },
+      ];
+    }
+    case 'text':
+      return [
+        {
+          label: 'Text',
+          type: 'text',
+          live: true,
+          rows: 2,
+          get: () => sh.text,
+          set: (v) => {
+            if (!String(v).trim()) throw new Error('Bitte einen Text eingeben.');
+            sh.text = String(v);
+          },
+          /** leer ist beim Tippen erlaubt (z.B. alles löschen und neu schreiben) – erst beim Verlassen zurücksetzen */
+          allowEmptyWhileTyping: true,
+        },
+        {
+          label: 'Schrift',
+          type: 'select',
+          options: fontNames().map((n) => [n, n] as [string, string]),
+          get: () => sh.font,
+          set: (v) => (sh.font = String(v)),
+        },
+        { label: 'Schrift aus Datei laden …', type: 'button', get: () => '', set: () => undefined, action: () => pickFontFile(it) },
+        ...(hasBold(sh.font) ? [{ label: 'Fett', type: 'check', get: () => sh.bold, set: (v) => (sh.bold = v as boolean) } as FieldSpec] : []),
+        num('Höhe Großbuchst.', 'mm', () => sh.height, (v) => (sh.height = v), 0.5),
+        num('Zeilenabstand', '×', () => sh.lineSpacing, (v) => (sh.lineSpacing = v), 0.5, 0.05),
+        num('Laufweite', 'mm', () => sh.letterSpacing, (v) => (sh.letterSpacing = v), -5, 0.1),
+        num('Verfügbare Breite', 'mm, 0 = auto', () => sh.width ?? 0, (v) => (sh.width = v), 0, 1),
+        ...(sh.width ? [{ label: 'Zu lange Zeilen verkleinern', type: 'check', get: () => sh.fit !== false, set: (v) => (sh.fit = v as boolean) } as FieldSpec] : []),
+        {
+          label: 'Ausrichtung',
+          type: 'select',
+          options: [
+            ['left', 'Links'],
+            ['center', 'Zentriert'],
+            ['right', 'Rechts'],
+          ],
+          get: () => sh.align,
+          set: (v) => (sh.align = v as 'left' | 'center' | 'right'),
+        },
+        op(),
+      ];
     case 'polygon':
       return [
         { label: 'Ecken', type: 'int', min: 3, max: 100, step: 1, get: () => sh.n, set: (v) => (sh.n = v as number) },
@@ -484,84 +602,172 @@ function specFor(sh: Shape): FieldSpec[] {
   }
 }
 
+function editorHint(it: Item): string {
+  const sh = it.shape;
+  if (!sh) return 'Datei – Größe und Inhalt im Zeichenprogramm ändern, dann „Neu laden“. Rot = schneiden, Blau = gravieren, Rest = Raster.';
+  if (sh.kind === 'test')
+    return `Jedes Feld läuft mit seiner eigenen Geschwindigkeit (Zahl darunter, mm/s); Durchgänge wie unter „Auftrag“ (${sh.mode === 'raster' ? 'Raster-Gravur' : 'Vektor-Gravur'}). Die Leistung stellst du am Poti ein.`;
+  if (sh.kind === 'rect' && sh.frame) {
+    const t = frameTargets(it);
+    return `Rahmen um ${t.length === 1 ? `„${t[0].name}“` : 'alle Objekte'}. Verschiebt sich mit dem Objekt.`;
+  }
+  if (sh.kind === 'text')
+    return [
+      ...it.design.warnings.map((w) => `⚠ ${w}`),
+      sh.width ? 'Ausgerichtet wird innerhalb der verfügbaren Breite (Objektrahmen).' : 'Mit „Verfügbare Breite“ richtest du den Text in einem festen Feld aus (z.B. zentriert auf einem Schild).',
+      'Füllen = Buchstaben als Raster gravieren. Gravieren/Schneiden = Umriss als Vektor. Eigene Schriften: TTF, OTF oder WOFF.',
+    ].join(' ');
+  if (sh.kind === 'polyline') return 'Punkte relativ zur linken oberen Ecke. Füllen geht nur bei geschlossener Polylinie.';
+  return '';
+}
+
+const ICON_TRASH =
+  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+
+/** Aktueller Aufbau des Popovers – bleibt er gleich, werden nur die Werte aktualisiert (Fokus bleibt erhalten). */
+let editorState: { sig: string; inputs: { f: FieldSpec; el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement }[] } | null = null;
+
+/** Parameter-Popover des ausgewählten Objekts (schwebt neben dem Objekt auf der Arbeitsfläche). */
 function renderEditor() {
   const box = $('itemEditor');
   const it = selected();
-  if (!it) {
+  if (!it || tool === 'polyline') {
     box.hidden = true;
     box.replaceChildren();
+    editorState = null;
+    return;
+  }
+  const specs = it.shape ? specFor(it.shape, it) : [];
+  const sig = `${it.id}|${specs.map((f) => `${f.label}:${f.type}:${f.options?.map((o) => o[0]).join(',') ?? ''}`).join('|')}`;
+  if (editorState?.sig === sig && !box.hidden) {
+    // nur Werte auffrischen
+    for (const { f, el } of editorState.inputs) {
+      if (document.activeElement === el) continue;
+      if (el instanceof HTMLInputElement && el.type === 'checkbox') el.checked = Boolean(f.get());
+      else el.value = String(f.get());
+    }
+    box.querySelector('.poptitle')!.textContent = it.name;
+    box.querySelector('.popsize')!.textContent = `${fmt1(it.design.widthMm)} × ${fmt1(it.design.heightMm)} mm`;
+    box.querySelector('.hint')!.textContent = editorHint(it);
+    positionPopover();
     return;
   }
   box.hidden = false;
-  const kids: HTMLElement[] = [];
-  const title = document.createElement('div');
-  title.className = 'edtitle';
+  const hdr = document.createElement('div');
+  hdr.className = 'pophead';
+  const sw = document.createElement('span');
+  sw.className = 'sw ' + itemKind(it);
+  const title = document.createElement('span');
+  title.className = 'poptitle';
   title.textContent = it.name;
-  kids.push(title);
-  if (!it.shape) {
-    const h = document.createElement('div');
-    h.className = 'hint';
-    h.textContent = 'Datei – Größe und Inhalt im Zeichenprogramm ändern, dann „Neu laden“. Rot = schneiden, Blau = gravieren, Rest = Raster.';
-    kids.push(h);
-  } else {
-    const grid = document.createElement('div');
-    grid.className = 'settings';
-    const sh = it.shape;
-    for (const f of specFor(sh)) {
-      const label = document.createElement('label');
-      let input: HTMLInputElement | HTMLSelectElement;
-      if (f.type === 'select') {
-        const s = document.createElement('select');
-        for (const [v, t] of f.options!) s.add(new Option(t, v));
-        s.value = String(f.get());
-        input = s;
-      } else {
-        const i = document.createElement('input');
-        if (f.type === 'check') {
-          i.type = 'checkbox';
-          i.checked = Boolean(f.get());
-          label.className = 'check';
-        } else {
-          i.type = 'number';
-          i.step = String(f.step ?? 0.5);
-          if (f.min !== undefined) i.min = String(f.min);
-          if (f.max !== undefined) i.max = String(f.max);
-          i.value = String(f.get());
-        }
-        input = i;
-      }
-      input.addEventListener('change', () => void onFieldChange(it, f, input));
+  title.title = it.name;
+  const size = document.createElement('span');
+  size.className = 'popsize';
+  size.textContent = `${fmt1(it.design.widthMm)} × ${fmt1(it.design.heightMm)} mm`;
+  const del = document.createElement('button');
+  del.className = 'iconbtn danger';
+  del.title = 'Entfernen (Entf)';
+  del.innerHTML = ICON_TRASH;
+  del.addEventListener('click', () => removeItem(it.id));
+  const close = document.createElement('button');
+  close.className = 'iconbtn';
+  close.title = 'Schließen (Esc)';
+  close.textContent = '×';
+  close.addEventListener('click', () => select(null));
+  hdr.append(sw, title, size, del, close);
+
+  const grid = document.createElement('div');
+  grid.className = 'popgrid';
+  const inputs: NonNullable<typeof editorState>['inputs'] = [];
+  for (const f of specs) {
+    if (f.type === 'button') {
+      const b = document.createElement('button');
+      b.className = 'popbtn';
+      b.textContent = f.label;
+      b.disabled = busy;
+      b.addEventListener('click', () => f.action?.());
+      grid.append(b);
+      continue;
+    }
+    const label = document.createElement('label');
+    let el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+    if (f.type === 'select') {
+      const s = document.createElement('select');
+      for (const [v, t] of f.options!) s.add(new Option(t, v));
+      s.value = String(f.get());
+      el = s;
+    } else if (f.type === 'text') {
+      const t = document.createElement('textarea');
+      t.value = String(f.get());
+      t.rows = Math.min(8, Math.max(f.rows ?? 3, t.value.split('\n').length));
+      t.spellcheck = false;
+      label.className = 'text';
+      el = t;
+    } else {
+      const i = document.createElement('input');
       if (f.type === 'check') {
-        label.append(input, document.createTextNode(' ' + f.label));
+        i.type = 'checkbox';
+        i.checked = Boolean(f.get());
+        label.className = 'check';
       } else {
-        label.append(document.createTextNode(f.label + (f.unit ? ` (${f.unit})` : '')), input);
+        i.type = 'number';
+        i.step = String(f.step ?? 0.5);
+        if (f.min !== undefined) i.min = String(f.min);
+        if (f.max !== undefined) i.max = String(f.max);
+        i.value = String(f.get());
       }
-      grid.append(label);
+      el = i;
     }
-    kids.push(grid);
-    if (sh.kind === 'test') {
-      const h = document.createElement('div');
-      h.className = 'hint';
-      h.textContent = `Jedes Feld läuft mit seiner eigenen Geschwindigkeit (Zahl darunter, mm/s); Durchgänge wie unter „Auftrag“ (${sh.mode === 'raster' ? 'Raster-Gravur' : 'Vektor-Gravur'}). Die Leistung stellst du am Poti ein.`;
-      kids.push(h);
-    } else if (sh.kind === 'rect' && sh.frame) {
-      const h = document.createElement('div');
-      h.className = 'hint';
-      const t = frameTargets(it);
-      h.textContent = `Rahmen um ${t.length === 1 ? `„${t[0].name}“` : 'alle Objekte'} – ${fmt1(sh.w)} × ${fmt1(sh.h)} mm. Verschiebt sich mit dem Objekt.`;
-      kids.push(h);
+    el.addEventListener('change', () => void onFieldChange(it, f, el));
+    if (f.live) {
+      let timer = 0;
+      el.addEventListener('input', () => {
+        clearTimeout(timer);
+        timer = window.setTimeout(() => void onFieldChange(it, f, el, true), 350);
+      });
     }
+    if (f.type === 'check') label.append(el, document.createTextNode(' ' + f.label));
+    else label.append(document.createTextNode(f.label + (f.unit ? ` (${f.unit})` : '')), el);
+    grid.append(label);
+    inputs.push({ f, el });
   }
-  box.replaceChildren(...kids);
+  const hint = document.createElement('div');
+  hint.className = 'hint';
+  hint.textContent = editorHint(it);
+  box.replaceChildren(hdr, ...(specs.length ? [grid] : []), hint);
+  editorState = { sig, inputs };
+  positionPopover();
 }
 
-async function onFieldChange(it: Item, f: FieldSpec, input: HTMLInputElement | HTMLSelectElement) {
+/** Popover neben das ausgewählte Objekt setzen (rechts, sonst links), innerhalb der Arbeitsfläche. */
+function positionPopover() {
+  const box = $('itemEditor');
+  const it = selected();
+  if (!it || box.hidden) return;
+  box.style.visibility = drag?.moved ? 'hidden' : '';
+  const sw = stage.clientWidth;
+  const sh = stage.clientHeight;
+  const pw = box.offsetWidth;
+  const ph = box.offsetHeight;
+  const L = view.ox + it.x * view.k;
+  const R = L + it.design.widthMm * view.k;
+  const T = view.oy + it.y * view.k;
+  let x = R + 14;
+  if (x + pw > sw - 8) x = L - 14 - pw;
+  if (x < 8) x = Math.max(8, sw - pw - 8);
+  const y = Math.max(8, Math.min(T, sh - ph - 8));
+  box.style.left = `${Math.round(x)}px`;
+  box.style.top = `${Math.round(y)}px`;
+}
+
+async function onFieldChange(it: Item, f: FieldSpec, input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, typing = false) {
   if (busy) {
     renderEditor();
     return;
   }
+  if (typing && f.allowEmptyWhileTyping && !input.value.trim()) return;
   let v: number | string | boolean;
-  if (f.type === 'select') v = input.value;
+  if (f.type === 'select' || f.type === 'text') v = input.value;
   else if (f.type === 'check') v = (input as HTMLInputElement).checked;
   else {
     let n = parseFloat(input.value.replace(',', '.'));
@@ -574,7 +780,22 @@ async function onFieldChange(it: Item, f: FieldSpec, input: HTMLInputElement | H
     if (f.max !== undefined) n = Math.min(f.max, n);
     v = n;
   }
-  f.set(v);
+  try {
+    f.set(v);
+  } catch (e) {
+    setStatus((e as Error).message, 'error');
+    if (f.type === 'check') (input as HTMLInputElement).checked = Boolean(f.get());
+    else input.value = String(f.get());
+    return;
+  }
+  if (it.shape) it.name = shapeName(it.shape);
+  if (it.shape?.kind === 'polyline') {
+    // Lage auf dem Bett beibehalten, Punkte wieder auf die linke obere Ecke beziehen
+    const n = normalizePoints(it.shape.points);
+    it.shape.points = n.points;
+    it.x += n.dx;
+    it.y += n.dy;
+  }
   if (isFrame(it)) fitFrame(it);
   if (await rebuildShape(it)) {
     clampItem(it);
@@ -582,6 +803,170 @@ async function onFieldChange(it: Item, f: FieldSpec, input: HTMLInputElement | H
     renderEditor();
     refreshAll();
   }
+}
+
+// ------------------------------------------------------------------ Werkzeuge / Polylinie zeichnen
+
+type Tool = 'select' | 'polyline';
+let tool: Tool = 'select';
+/** Polylinie in Arbeit: Punkte in mm auf dem Bett */
+let draft: { pts: [number, number][]; cursor: [number, number] | null } | null = null;
+
+function setTool(t: Tool) {
+  tool = t;
+  draft = t === 'polyline' ? { pts: [], cursor: null } : null;
+  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
+  $('drawHint').hidden = t !== 'polyline';
+  canvas.style.cursor = t === 'polyline' ? 'crosshair' : 'default';
+  if (t === 'polyline') selectedId = null;
+  renderEditor();
+  renderList();
+  updateInfo();
+  draw();
+}
+
+function eventMm(e: MouseEvent): [number, number] {
+  const r = canvas.getBoundingClientRect();
+  return [(e.clientX - r.left - view.ox) / view.k, (e.clientY - r.top - view.oy) / view.k];
+}
+
+/** Mauspunkt fürs Zeichnen: Raster 0,5 mm (Alt = frei), Shift = Winkel in 15°-Schritten. */
+function draftPoint(e: MouseEvent): [number, number] {
+  let [x, y] = eventMm(e);
+  if (!e.altKey) {
+    x = Math.round(x * 2) / 2;
+    y = Math.round(y * 2) / 2;
+  }
+  const last = draft?.pts[draft.pts.length - 1];
+  if (e.shiftKey && last) {
+    const L = Math.hypot(x - last[0], y - last[1]);
+    const step = Math.PI / 12;
+    const a = Math.round(Math.atan2(y - last[1], x - last[0]) / step) * step;
+    x = Math.round((last[0] + L * Math.cos(a)) * 100) / 100;
+    y = Math.round((last[1] + L * Math.sin(a)) * 100) / 100;
+  }
+  return [Math.max(0, Math.min(S.bedW, x)), Math.max(0, Math.min(S.bedH, y))];
+}
+
+function draftClick(e: PointerEvent) {
+  if (!draft) return;
+  const p = draftPoint(e);
+  const pts = draft.pts;
+  const px = (a: [number, number], b: [number, number]) => Math.hypot(a[0] - b[0], a[1] - b[1]) * view.k;
+  if (pts.length >= 3 && px(pts[0], p) < 8) return void finishDraft(true); // Klick auf den Startpunkt schließt
+  if (pts.length && px(pts[pts.length - 1], p) < 4) return void finishDraft(false); // Doppelklick beendet
+  pts.push(p);
+  draft.cursor = p;
+  draw();
+}
+
+async function finishDraft(closed: boolean) {
+  if (!draft) return;
+  const pts = draft.pts.slice();
+  setTool('select');
+  if (pts.length < 2) {
+    setStatus('Polylinie verworfen – mindestens 2 Punkte nötig.', 'warn');
+    return;
+  }
+  const n = normalizePoints(pts);
+  const it: Item = { id: nextId++, name: SHAPE_NAMES.polyline, x: n.dx, y: n.dy, design: null as unknown as Design, version: 0, shape: { kind: 'polyline', points: n.points, closed, op: 'cut' } };
+  if (!(await rebuildShape(it))) return;
+  clampItem(it);
+  items.push(it);
+  selectedId = it.id;
+  setOpsFromContent();
+  setStatus(`Polylinie mit ${pts.length} Punkten${closed ? ' (geschlossen)' : ''} erstellt.`);
+  renderEditor();
+  refreshAll();
+}
+
+function drawDraft(ctx: CanvasRenderingContext2D, X: (mm: number) => number, Y: (mm: number) => number) {
+  if (!draft) return;
+  const pts = draft.cursor ? [...draft.pts, draft.cursor] : draft.pts;
+  const accent = css('--accent');
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y))));
+  ctx.stroke();
+  ctx.fillStyle = accent;
+  for (const [x, y] of draft.pts) ctx.fillRect(X(x) - 2.5, Y(y) - 2.5, 5, 5);
+  const first = draft.pts[0];
+  const c = draft.cursor;
+  if (first && c && draft.pts.length >= 3 && Math.hypot(first[0] - c[0], first[1] - c[1]) * view.k < 8) {
+    ctx.beginPath();
+    ctx.arc(X(first[0]), Y(first[1]), 7, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  // Länge/Winkel des aktuellen Segments
+  const last = draft.pts[draft.pts.length - 1];
+  if (c) {
+    const text = last
+      ? `${fmt1(Math.hypot(c[0] - last[0], c[1] - last[1]))} mm · ${Math.round((Math.atan2(-(c[1] - last[1]), c[0] - last[0]) * 180) / Math.PI)}°`
+      : `X ${fmt1(c[0])} / Y ${fmt1(c[1])}`;
+    ctx.font = '11px -apple-system, system-ui, sans-serif';
+    const w = ctx.measureText(text).width + 10;
+    const tx = X(c[0]) + 12;
+    const ty = Y(c[1]) + 12;
+    ctx.fillStyle = css('--panel');
+    ctx.strokeStyle = css('--line');
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(tx, ty, w, 18, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = css('--text');
+    ctx.textAlign = 'left';
+    ctx.fillText(text, tx + 5, ty + 12.5);
+  }
+}
+
+// ------------------------------------------------------------------ Schwebende Werkzeugpalette
+
+const PALETTE_KEY = 'k40web.palette.v1';
+
+function initPalette() {
+  const pal = $('palette');
+  const grip = $('paletteGrip');
+  const place = (x: number, y: number) => {
+    const maxX = Math.max(0, stage.clientWidth - pal.offsetWidth - 4);
+    const maxY = Math.max(0, stage.clientHeight - pal.offsetHeight - 4);
+    pal.style.left = `${Math.round(Math.max(4, Math.min(x, maxX)))}px`;
+    pal.style.top = `${Math.round(Math.max(4, Math.min(y, maxY)))}px`;
+  };
+  try {
+    const p = JSON.parse(localStorage.getItem(PALETTE_KEY) ?? 'null');
+    if (p) place(p.x, p.y);
+  } catch {
+    /* egal */
+  }
+  let d: { sx: number; sy: number; x: number; y: number } | null = null;
+  grip.addEventListener('pointerdown', (e) => {
+    d = { sx: e.clientX, sy: e.clientY, x: pal.offsetLeft, y: pal.offsetTop };
+    grip.setPointerCapture(e.pointerId);
+  });
+  grip.addEventListener('pointermove', (e) => {
+    if (!d) return;
+    place(d.x + e.clientX - d.sx, d.y + e.clientY - d.sy);
+    draw();
+  });
+  grip.addEventListener('pointerup', () => {
+    if (!d) return;
+    d = null;
+    try {
+      localStorage.setItem(PALETTE_KEY, JSON.stringify({ x: pal.offsetLeft, y: pal.offsetTop }));
+    } catch {
+      /* egal */
+    }
+  });
+  new ResizeObserver(() => place(pal.offsetLeft, pal.offsetTop)).observe(stage);
+  document.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) =>
+    b.addEventListener('click', () => {
+      const t = b.dataset.tool as Tool;
+      if (busy) return;
+      setTool(t === tool && t === 'polyline' ? 'select' : t);
+    }),
+  );
 }
 
 // ------------------------------------------------------------------ Info / Knöpfe
@@ -655,7 +1040,7 @@ function updateButtons() {
   $<HTMLButtonElement>('btnReload').disabled = busy || !items.some((it) => it.file);
   $<HTMLButtonElement>('btnStop').disabled = !busy || !laser;
   for (const id of ['btnHome', 'btnUnlock', 'btnStatus']) $<HTMLButtonElement>(id).disabled = busy || !laser;
-  document.querySelectorAll<HTMLButtonElement>('[data-jog],[data-corner],#btnGoto,#btnCenterHead,[data-add],#itemList button').forEach((b) => (b.disabled = busy));
+  document.querySelectorAll<HTMLButtonElement>('[data-jog],[data-corner],#btnGoto,#btnCenterHead,[data-add],[data-tool],#itemList button,#itemEditor button').forEach((b) => (b.disabled = busy));
   $('btnConnect').hidden = laser !== null;
   $('btnDisconnect').hidden = laser === null;
   const silent = laser !== null && responsive === false;
@@ -1070,8 +1455,11 @@ function draw() {
   ctx.clearRect(0, 0, rect.width, rect.height);
 
   const m = 34;
-  const k = Math.min((rect.width - 2 * m) / S.bedW, (rect.height - 2 * m) / S.bedH);
-  view = { k, ox: (rect.width - S.bedW * k) / 2, oy: (rect.height - S.bedH * k) / 2 };
+  // Platz für die links angedockte Werkzeugpalette freihalten
+  const pal = $('palette');
+  const ml = pal.offsetLeft < 60 ? Math.max(m, pal.offsetLeft + pal.offsetWidth + 16) : m;
+  const k = Math.min((rect.width - ml - m) / S.bedW, (rect.height - 2 * m) / S.bedH);
+  view = { k, ox: ml + (rect.width - ml - m - S.bedW * k) / 2, oy: (rect.height - S.bedH * k) / 2 };
   const X = (mm: number) => view.ox + mm * k;
   const Y = (mm: number) => view.oy + mm * k;
 
@@ -1162,6 +1550,9 @@ function draw() {
   ctx.moveTo(hx, hy - 11);
   ctx.lineTo(hx, hy + 11);
   ctx.stroke();
+
+  drawDraft(ctx, X, Y);
+  positionPopover();
 }
 
 let simLayer: { sim: SimResult; w: number; h: number; canvas: HTMLCanvasElement; vectors: SimResult['segments'] } | null = null;
@@ -1253,6 +1644,7 @@ function hitTest(e: PointerEvent): Item | null {
 
 canvas.addEventListener('pointerdown', (e) => {
   if (busy) return;
+  if (tool === 'polyline') return draftClick(e);
   const hit = hitTest(e);
   select(hit?.id ?? null);
   if (!hit) return;
@@ -1261,6 +1653,13 @@ canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener('pointermove', (e) => {
+  if (tool === 'polyline') {
+    if (draft) {
+      draft.cursor = draftPoint(e);
+      draw();
+    }
+    return;
+  }
   if (!drag) {
     canvas.style.cursor = !busy && hitTest(e) ? 'grab' : 'default';
     return;
@@ -1286,6 +1685,7 @@ canvas.addEventListener('pointerup', () => {
 
 function init() {
   bindSettings();
+  initPalette();
   $('fileInput').addEventListener('change', (e) => {
     const files = Array.from((e.target as HTMLInputElement).files ?? []);
     void openFiles(files, true);
@@ -1343,6 +1743,18 @@ function init() {
   window.addEventListener('keydown', (e) => {
     const t = e.target;
     if (t instanceof Element && t.closest('input,select,textarea,dialog')) return;
+    if (tool === 'polyline') {
+      if (e.key === 'Escape') {
+        setTool('select');
+        setStatus('Zeichnen abgebrochen.');
+      } else if (e.key === 'Enter') void finishDraft(false);
+      else if (e.key === 'Backspace' || e.key === 'Delete') {
+        draft?.pts.pop();
+        draw();
+      } else return;
+      e.preventDefault();
+      return;
+    }
     const map: Record<string, [number, number]> = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
     if (map[e.key]) {
       e.preventDefault();

@@ -1,27 +1,28 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { parse } from 'opentype.js';
+import { capHeightRatio, layoutText } from '../src/core/text';
 import { flattenPath } from '../src/core/pathFlatten';
 import { DEFAULT_JOB, buildJob, rasterToEcoords } from '../src/core/job';
 import { simulateEgv } from '../src/core/egvSim';
-import { defaultShape, shapeOutline, testLayout, type TestShape } from '../src/core/shapes';
+import { defaultShape, formatPoints, normalizePoints, parsePoints, shapeOutline, testLayout, type TestShape } from '../src/core/shapes';
 import { composeExtras, composeVectors, unionBox, type Item } from '../src/io/layout';
 
 const fakeItem = (id: number, x: number, y: number, w: number, h: number, extra: Partial<Item> = {}): Item =>
   ({ id, name: 'x', x, y, version: 1, design: { name: 'x', widthMm: w, heightMm: h, cut: [], engrave: [], hasRaster: false, preview: null, warnings: [] }, ...extra }) as unknown as Item;
 
 describe('Formen', () => {
-  it('Linie: Größe aus Länge und Winkel, Start im Ursprung des Rahmens', () => {
-    const o = shapeOutline({ kind: 'line', length: 10, angle: 90, op: 'cut' });
-    expect(o.w).toBeCloseTo(0);
-    expect(o.h).toBeCloseTo(10);
+  it('Polylinie: Größe, geschlossen, Punkte als Text', () => {
+    const o = shapeOutline({ kind: 'polyline', points: [[0, 10], [5, 0], [20, 4]], closed: true, op: 'cut' });
+    expect([o.w, o.h]).toEqual([20, 10]);
     const [pl] = flattenPath(o.d);
-    expect(pl[0][1]).toBeCloseTo(10); // nach oben: Start unten
-    expect(pl[1][1]).toBeCloseTo(0);
-    const d = shapeOutline({ kind: 'line', length: 10, angle: 135, op: 'cut' });
-    const [p2] = flattenPath(d.d);
-    for (const [x, y] of p2) {
-      expect(x).toBeGreaterThanOrEqual(-1e-9);
-      expect(y).toBeGreaterThanOrEqual(-1e-9);
-    }
+    expect(pl.length).toBe(4);
+    expect(pl[0]).toEqual(pl[3]);
+    const n = normalizePoints([[10, 12], [15, 7.5]]);
+    expect(n).toEqual({ points: [[0, 4.5], [5, 0]], dx: 10, dy: 7.5 });
+    expect(formatPoints(n.points)).toBe('0; 4,5\n5; 0');
+    expect(parsePoints('0; 4,5\n5 0\n1.5,2\n\n')).toEqual([[0, 4.5], [5, 0], [1.5, 2]]);
+    expect(() => parsePoints('1;2;3')).toThrow();
   });
 
   it('Vieleck liegt im Rahmen und ist geschlossen', () => {
@@ -93,5 +94,67 @@ describe('Mehrere Objekte', () => {
     const data = buildJob({ extra: ex }, { raster: false, engrave: true, cut: false }, DEFAULT_JOB);
     const speeds = new Set(simulateEgv(data).segments.filter((s) => s.laser).map((s) => s.speed));
     expect(speeds.size).toBe(3);
+  });
+});
+
+describe('Text', () => {
+  const font = parse(readFileSync('node_modules/@fontsource/roboto/files/roboto-latin-400-normal.woff').buffer as ArrayBuffer);
+  const base = { height: 10, lineSpacing: 1.25, letterSpacing: 0, align: 'left' as const };
+
+  it('Höhe der Großbuchstaben entspricht der Vorgabe', () => {
+    const t = layoutText(font, { ...base, text: 'HEH' });
+    expect(t.h).toBeCloseTo(10, 1);
+    expect(t.w).toBeGreaterThan(15);
+    expect(capHeightRatio(font)).toBeGreaterThan(0.6);
+    const polys = flattenPath(t.d, [1, 0, 0, 1, t.ox, t.oy]);
+    for (const p of polys)
+      for (const [x, y] of p) {
+        expect(x).toBeGreaterThanOrEqual(-1e-3);
+        expect(y).toBeGreaterThanOrEqual(-1e-3);
+        expect(y).toBeLessThanOrEqual(t.h + 1e-3);
+      }
+  });
+
+  it('Mehrzeilig, Laufweite und Umlaute', () => {
+    const one = layoutText(font, { ...base, text: 'ÄÖÜ' });
+    const two = layoutText(font, { ...base, text: 'ÄÖÜ\nHH' });
+    expect(two.h).toBeGreaterThan(one.h + 10);
+    const spaced = layoutText(font, { ...base, text: 'HHH', letterSpacing: 2 });
+    const plain = layoutText(font, { ...base, text: 'HHH' });
+    expect(spaced.w - plain.w).toBeCloseTo(4, 1);
+    expect(layoutText(font, { ...base, text: '   ' }).d).toBe('');
+  });
+
+  it('Ausrichtung innerhalb einer verfügbaren Breite', () => {
+    const inkX = (t: ReturnType<typeof layoutText>) => {
+      const xs = flattenPath(t.d, [1, 0, 0, 1, t.ox, t.oy]).flat().map((p) => p[0]);
+      return [Math.min(...xs), Math.max(...xs)];
+    };
+    const l = layoutText(font, { ...base, text: 'HH', width: 80, align: 'left' });
+    const c = layoutText(font, { ...base, text: 'HH', width: 80, align: 'center' });
+    const r = layoutText(font, { ...base, text: 'HH', width: 80, align: 'right' });
+    for (const t of [l, c, r]) {
+      expect(t.w).toBeCloseTo(80, 3);
+      expect(t.overflow).toBe(false);
+    }
+    const [l0] = inkX(l);
+    const [c0, c1] = inkX(c);
+    const [, r1] = inkX(r);
+    expect(l0).toBeCloseTo(0, 3);
+    expect(r1).toBeCloseTo(80, 3);
+    expect((c0 + c1) / 2).toBeCloseTo(40, 3);
+  });
+
+  it('Zu lange Zeile: Überlänge melden oder verkleinern', () => {
+    const long = { ...base, text: 'Charlotte', width: 30, align: 'center' as const };
+    const over = layoutText(font, { ...long, fit: false });
+    expect(over.overflow).toBe(true);
+    expect(over.w).toBeGreaterThan(30);
+    const fit = layoutText(font, { ...long, fit: true });
+    expect(fit.overflow).toBe(false);
+    expect(fit.height).toBeLessThan(10);
+    expect(fit.w).toBeLessThanOrEqual(30 + 1e-3);
+    // passt schon -> nicht vergrößern
+    expect(layoutText(font, { ...base, text: 'Hi', width: 80, fit: true }).height).toBeCloseTo(10, 3);
   });
 });

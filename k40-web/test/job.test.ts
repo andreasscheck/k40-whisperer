@@ -22,6 +22,20 @@ describe('Pfade', () => {
     expect(last[1]).toBeCloseTo(5);
   });
 
+  it('Koordinatenpaare nach M/m sind implizite Linien (Inkscape-Pfade)', () => {
+    const [star] = flattenPath('M 7.5,0.55 8.25,1.95 9.8,2.15 8.65,3.2 8.95,4.65 7.5,3.9 6.05,4.65 6.35,3.2 5.2,2.15 6.75,1.95 Z');
+    expect(star.length).toBe(11);
+    expect(star[1]).toEqual([8.25, 1.95]);
+    expect(star[10]).toEqual(star[0]);
+    const flake = flattenPath('m 22.5,0.8 v 3.4 m -1.47,-2.55 2.94,1.7 m -2.94,0 2.94,-1.7');
+    expect(flake.length).toBe(3);
+    expect(flake[1][0][0]).toBeCloseTo(21.03);
+    expect(flake[1][1][0]).toBeCloseTo(23.97);
+    expect(flake[1][1][1]).toBeCloseTo(3.35); // 4,2 − 2,55 + 1,7
+    const [rel] = flattenPath('m 37.5,0.55 0.75,1.4 1.55,0.2 L 37.5,3.9 Z');
+    expect(rel.map(([x, y]) => [+x.toFixed(2), +y.toFixed(2)])).toEqual([[37.5, 0.55], [38.25, 1.95], [39.8, 2.15], [37.5, 3.9], [37.5, 0.55]]);
+  });
+
   it('Transformation wird angewendet', () => {
     const [pl] = flattenPath('M0 0 L1 0', [2, 0, 0, 3, 10, 20]);
     expect(pl).toEqual([[10, 20], [12, 20]]);

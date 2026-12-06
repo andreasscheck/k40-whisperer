@@ -215,7 +215,7 @@ export function flattenPath(d: string, m: Mat = IDENTITY, tol = 0.01): Polyline[
       continue;
     }
     const rel = cmd === cmd.toLowerCase();
-    const C = cmd.toUpperCase();
+    let C = cmd.toUpperCase();
     if (C === 'Z') {
       f.close(sx, sy);
       x = sx;
@@ -235,9 +235,11 @@ export function flattenPath(d: string, m: Mat = IDENTITY, tol = 0.01): Polyline[
           sx = x;
           sy = y;
           f.moveTo(x, y);
+          // weitere Koordinatenpaare nach M/m sind implizite Linien (L/l) – so speichert z.B. Inkscape
           cmd = rel ? 'l' : 'L';
+          C = 'L';
           lastCmd = 'M';
-          break;
+          continue;
         }
         case 'L':
           if (lastCmd === 'Z') f.moveTo(x, y);

@@ -5,7 +5,9 @@
 import { flattenPath, type Polyline } from '../core/pathFlatten';
 import type { ExtraPart, RasterBits } from '../core/job';
 import { SHAPE_NAMES, TEST_FONT_MM, fmtNum, shapeOutline, squarePoly, testLayout, type Shape, type TestField } from '../core/shapes';
+import { layoutText } from '../core/text';
 import { loadSvg, type Design } from './design';
+import { loadFont } from './fonts';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MM_PER_IN = 25.4;
@@ -81,24 +83,38 @@ export async function buildShapeDesign(shape: Shape): Promise<{ design: Design; 
       fields,
     };
   }
+  if (shape.kind === 'text') {
+    const font = await loadFont(shape.font, shape.bold);
+    const t = layoutText(font, shape);
+    if (!t.d) throw new Error('Der Text enthält keine darstellbaren Zeichen.');
+    const warnings: string[] = [];
+    if (t.overflow) warnings.push(`Text ist breiter als ${fmtNum(shape.width ?? 0)} mm.`);
+    else if (t.height < shape.height - 0.05) warnings.push(`Auf ${fmtNum(t.height)} mm Höhe verkleinert, damit er in die Breite passt.`);
+    if (shape.op === 'fill') {
+      const d = await loadSvg(name, svgText(t.w, t.h, `<path d="${t.d}" transform="translate(${t.ox} ${t.oy})" fill="#000"/>`), OPTS);
+      return { design: { ...d, warnings } };
+    }
+    return { design: { ...vectorDesign(name, flattenPath(t.d, [1, 0, 0, 1, t.ox, t.oy], 0.01), t.w, t.h, shape.op), warnings } };
+  }
   const o = shapeOutline(shape);
-  if (shape.op === 'fill') {
+  if (shape.op === 'fill' && o.closed && o.w > 0 && o.h > 0) {
     const d = await loadSvg(name, svgText(o.w, o.h, `<path d="${o.d}" fill="#000" fill-rule="evenodd"/>`), OPTS);
     return { design: { ...d, warnings: [] } };
   }
-  const polys = flattenPath(o.d, undefined, 0.01);
+  return { design: vectorDesign(name, flattenPath(o.d, undefined, 0.01), o.w, o.h, shape.op) };
+}
+
+function vectorDesign(name: string, polys: Polyline[], w: number, h: number, op: string): Design {
   return {
-    design: {
-      name,
-      widthMm: o.w,
-      heightMm: o.h,
-      cut: shape.op === 'cut' ? polys : [],
-      engrave: shape.op === 'engrave' ? polys : [],
-      hasRaster: false,
-      rasterSvg: emptyDoc(),
-      preview: null,
-      warnings: [],
-    },
+    name,
+    widthMm: w,
+    heightMm: h,
+    cut: op !== 'engrave' ? polys : [], // offene/leere Füllformen werden geschnitten
+    engrave: op === 'engrave' ? polys : [],
+    hasRaster: false,
+    rasterSvg: emptyDoc(),
+    preview: null,
+    warnings: [],
   };
 }
 
